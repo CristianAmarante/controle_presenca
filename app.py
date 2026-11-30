@@ -9,7 +9,7 @@ from servicos.automacao import consolidar_automatico
 from servicos.leitor_inadimplentes import ler_inadimplentes
 from servicos.certificados import gerar_certificados, periodo_certificado
 
-st.set_page_config(page_title='Controle de presença', page_icon='📋', layout='wide')
+st.set_page_config(page_title='Controle de presença', page_icon='🫠', layout='wide')
 
 
 def motivo(r):
