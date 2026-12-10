@@ -6,16 +6,18 @@ import pandas as pd
 import streamlit as st
 from servicos.processar_presencas import processar_presencas
 from servicos.automacao import consolidar_automatico
-from servicos.leitor_inadimplentes import ler_inadimplentes
+from servicos.leitor_inadimplentes import ler_relatorio_financeiro, aplicar_sem_pendencias, PENDENTES, SEM_PENDENCIAS
 from servicos.certificados import gerar_certificados, periodo_certificado
 
-st.set_page_config(page_title='Controle de presença', page_icon='🫠', layout='wide')
+st.set_page_config(page_title='Controle de presença', page_icon='📋', layout='wide')
 
 
 def motivo(r):
     if r['selecionado']: return 'Selecionado'
     if r['situacao'] == 'MATRICULA TRANCADA': return 'Anotação de trancamento identificada'
     if r.get('suspeita_trancamento'): return 'Possível matrícula trancada (não confirmada)'
+    if r['situacao_selecao'] == 'FINANCEIRO NAO VALIDADO': return 'Frequência integral; arquivo financeiro não validado'
+    if r['situacao_selecao'] == 'FINANCEIRO NAO CONFIRMADO': return 'Não consta na lista de alunos sem parcelas pendentes'
     if r['situacao_selecao'] == 'EXCLUIDO POR INADIMPLENCIA': return 'Nome consta na lista financeira'
     if r['situacao_selecao'] in ('REVISAR FINANCEIRO','REVISAR IDENTIDADE'): return 'Identidade ou nome financeiro inconclusivo'
     if r['faltas']: return 'Falta detectada'
@@ -53,18 +55,20 @@ with st.sidebar:
     turma=st.text_input('Código da turma',placeholder='FS40').strip().upper()
     pdfs=st.file_uploader('Fichas de presença (.pdf)',type=['pdf'],accept_multiple_files=True)
     st.caption('Exemplo: FS40 06.10.2026 (1).pdf. Envie todas as fichas do período.')
-    fin=st.file_uploader('Lista de inadimplentes (.xls) — opcional',type=['xls'])
+    fin=st.file_uploader('Relatório financeiro (.xls) — opcional',type=['xls'])
+    st.caption('Aceita a lista de parcelas pendentes ou a lista de alunos sem parcelas pendentes (Total Pago).')
+    escopo=st.checkbox('O relatório financeiro corresponde à unidade e ao período das fichas.', key='financeiro_escopo_'+hashlib.sha256(fin.getvalue()).hexdigest()) if fin is not None else False
     st.caption('Sem o Excel, a seleção considera apenas a presença. Use o relatório financeiro do período correto.')
     iniciar=st.button('Processar documentos',type='primary')
     if st.button('Limpar resultados'):
         st.session_state.pop('auto_resultado',None)
         st.session_state.pop('auto_academico',None)
         st.session_state.pop('auto_certificados',None)
-    st.caption('Uso institucional autorizado. Processamento local; resultados ficam na sessão.')
+    st.caption('Uso institucional autorizado. Processamento no servidor da aplicação; resultados ficam na sessão.')
 
 # Vincula o resultado aos documentos atuais, evitando exportacao desatualizada.
 chave=(turma,tuple(sorted((a.name,hashlib.sha256(a.getvalue()).hexdigest()) for a in pdfs)),
-       (fin.name,hashlib.sha256(fin.getvalue()).hexdigest()) if fin else None)
+       (fin.name,hashlib.sha256(fin.getvalue()).hexdigest(),escopo) if fin is not None else None, 'financeiro_v2')
 if iniciar:
     st.session_state.pop('auto_resultado',None)
     st.session_state.pop('auto_certificados',None)
@@ -73,11 +77,6 @@ if iniciar:
     else:
         barra=st.progress(0,text='Analisando documentos…')
         try:
-            nomes_fin=None
-            if fin is not None:
-                with TemporaryDirectory(prefix='financeiro_') as pasta:
-                    p=Path(pasta)/'relatorio.xls'; p.write_bytes(fin.getvalue())
-                    nomes_fin=[r['nome'] for r in ler_inadimplentes(p)]
             # Reusa o processamento academico quando apenas o financeiro muda.
             cache=st.session_state.get('auto_academico')
             if cache and cache[0]==chave[:2]:
@@ -85,8 +84,29 @@ if iniciar:
             else:
                 registros,aulas,_=processar_presencas([(a.name,a.getvalue()) for a in pdfs],turma,lambda i,n:barra.progress(i/n,text=f'Fichas analisadas: {i} de {n}'))
                 st.session_state['auto_academico']=(chave[:2],registros,aulas)
-            registros,resultado=consolidar_automatico(registros,aulas,nomes_fin)
-            st.session_state['auto_resultado']=(chave,registros,aulas,resultado,None if nomes_fin is None else len(nomes_fin))
+            # Preserva o processamento acadêmico mesmo que o Excel seja inválido.
+            registros,academico=consolidar_automatico(registros,aulas,None)
+            resultado=academico
+            financeiro={'modelo':None,'total':None,'erro':None}
+            if fin is not None:
+                try:
+                    with TemporaryDirectory(prefix='financeiro_') as pasta:
+                        p=Path(pasta)/'relatorio.xls'; p.write_bytes(fin.getvalue())
+                        rel=ler_relatorio_financeiro(p)
+                    financeiro={k:rel[k] for k in ('modelo','total','unidade','periodo')}
+                    financeiro['erro']=None
+                    if not escopo:
+                        raise ValueError('Confirme na barra lateral que o relatório corresponde à unidade e ao período das fichas e clique em Processar documentos novamente.')
+                    if rel['modelo']==SEM_PENDENCIAS:
+                        if rel['periodo'] and not all(rel['periodo'][0] <= a <= rel['periodo'][1] for a in aulas):
+                            raise ValueError('As datas das fichas estão fora do período informado no relatório financeiro.')
+                        resultado=aplicar_sem_pendencias(academico,rel)
+                    else:
+                        registros,resultado=consolidar_automatico(st.session_state['auto_academico'][1],aulas,[r['nome'] for r in rel['registros']])
+                except Exception as e:
+                    financeiro['erro']=str(e)
+                    resultado=[dict(r, selecionado=False, situacao_financeira='NAO VALIDADA', situacao_selecao='FINANCEIRO NAO VALIDADO', motivo_financeiro='Relatório financeiro não validado.') if r['selecionado'] else dict(r) for r in academico]
+            st.session_state['auto_resultado']=(chave,registros,aulas,resultado,financeiro)
         except Exception as e:
             st.error(f'Não foi possível concluir o processamento: {e}')
         finally:
@@ -97,7 +117,7 @@ if not lote or lote[0]!=chave:
     st.subheader('Como começar')
     st.info('Informe a turma, envie as fichas e clique em Processar documentos. Se quiser, envie também a lista financeira.')
     st.stop()
-_,registros,aulas,resultado,nfin=lote
+_,registros,aulas,resultado,financeiro=lote
 selecionados=[r for r in resultado if r['selecionado']]
 trancados=[r for r in resultado if r['situacao']=='MATRICULA TRANCADA']
 inconclusivos=[r for r in resultado if not r['selecionado'] and motivo(r) in ('Nome ou assinatura inconclusivo','Não consta em todas as fichas','Identidade ou nome financeiro inconclusivo','Possível matrícula trancada (não confirmada)')]
@@ -106,22 +126,40 @@ st.subheader('2. Resultado da análise automática')
 st.caption(f'Turma {turma} · {len(aulas)} aula(s) · {aulas[0]} a {aulas[-1]}')
 a,b,c,d=st.columns(4)
 a.metric('Alunos identificados',len(resultado)); b.metric('Selecionados',len(selecionados)); c.metric('Trancamentos identificados',len(trancados)); d.metric('Não conclusivos',len(inconclusivos))
-if nfin is None: st.info('Filtro financeiro não aplicado. Resultado baseado somente nas fichas.')
-else: st.info(f'Filtro financeiro aplicado: {nfin} registros; {len(excluidos)} candidatos encontrados na lista. Ausência do nome não comprova quitação.')
+if financeiro['erro']:
+    st.error('A frequência foi analisada, mas a conferência financeira não foi concluída: '+financeiro['erro'])
+    st.info('O relatório acadêmico está disponível. A seleção final e os certificados estão bloqueados enquanto o filtro financeiro solicitado não for validado.')
+    candidatos=[r for r in resultado if r['situacao_selecao']=='FINANCEIRO NAO VALIDADO']
+    st.markdown('### Candidatos com 100% de presença (sem validação financeira)')
+    if candidatos: st.dataframe(tabela(candidatos),hide_index=True,use_container_width=True)
+    else: st.info('Nenhum candidato acadêmico sem alertas.')
+elif financeiro['modelo'] is None:
+    st.info('Filtro financeiro não aplicado. Resultado baseado somente nas fichas.')
+elif financeiro['modelo']==SEM_PENDENCIAS:
+    st.info(f"Modelo identificado: alunos sem parcelas pendentes — {financeiro['total']} registros. Somente os candidatos com nome único encontrado foram mantidos. Nome ausente não comprova inadimplência.")
+else:
+    st.info(f"Modelo identificado: parcelas pendentes — {financeiro['total']} registros; {len(excluidos)} candidatos encontrados na lista. Ausência do nome não comprova quitação.")
+if financeiro.get('unidade'):
+    st.caption('Unidade do relatório financeiro: '+financeiro['unidade'])
+if financeiro.get('periodo'):
+    st.caption('Período financeiro: '+' a '.join(financeiro['periodo']))
 if inconclusivos: st.warning('Registros que o sistema não conseguiu interpretar ficaram fora da seleção. Não é necessário corrigir para baixar o relatório.')
 st.markdown('### Alunos selecionados')
 st.write('Presença detectada em todas as fichas enviadas, sem pendências de identificação e conforme o filtro escolhido.')
 if selecionados: st.dataframe(tabela(selecionados),hide_index=True,use_container_width=True)
-else: st.info('Nenhum aluno atendeu aos critérios automáticos.')
+else: st.info('Seleção final indisponível enquanto o relatório financeiro não for validado.' if financeiro['erro'] else 'Nenhum aluno atendeu aos critérios automáticos.')
 st.download_button('Baixar relatório Excel',excel(registros,resultado),file_name=f'frequencia_{turma}.xlsx',mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',type='primary')
 st.markdown('### Certificados Aluno Nota 10')
 mes_cert, ano_cert = periodo_certificado(aulas)
 st.caption(f'Mês de referência: {mes_cert.capitalize()} de {ano_cert} · Sede Sul')
 if len({a[:7] for a in aulas}) > 1:
     st.warning('As fichas abrangem mais de um mês. O certificado usa o mês da ficha mais recente. Para premiar um único mês, envie apenas as fichas daquele período.')
-if not selecionados:
+unidade_cert_incompativel = bool(financeiro.get('unidade') and 'SUL' not in financeiro['unidade'].upper())
+if unidade_cert_incompativel and not financeiro['erro']:
+    st.warning('O relatório financeiro é de outra unidade. O template atual diz Sede Sul; a emissão de certificados está bloqueada para evitar certificados com unidade incorreta.')
+if financeiro['erro'] or unidade_cert_incompativel or not selecionados:
     st.session_state.pop('auto_certificados',None)
-    st.info('Nenhum certificado gerado, pois não há alunos selecionados.')
+    st.info('Certificados bloqueados: relatório financeiro não validado.' if financeiro['erro'] else 'Certificados indisponíveis: template da unidade incompatível.' if unidade_cert_incompativel else 'Nenhum certificado gerado, pois não há alunos selecionados.')
 else:
     try:
         cache_cert = st.session_state.get('auto_certificados')
