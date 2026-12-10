@@ -24,7 +24,7 @@ def _horizontais(binaria):
     return sorted(linhas), rotulos
 
 
-def _grupo_linhas(linhas, altura):
+def _grupo_linhas(linhas, altura, binaria=None):
     ys = [y for y, _ in linhas]
     distancias = np.diff(ys)
     candidatas = distancias[(distancias > altura * 0.008) &
@@ -41,16 +41,77 @@ def _grupo_linhas(linhas, altura):
     grupo = max(grupos, key=len)
     if len(grupo) < 4:
         raise ValueError('Tabela fora do padrao esperado.')
-    if len(grupos) > 1 and sum(len(g) == len(grupo) for g in grupos) > 1:
-        raise ValueError('Mais de uma tabela candidata; revisar pagina.')
-    return grupo
+    empatados = [g for g in grupos if len(g) == len(grupo)]
+    if len(empatados) == 1:
+        return grupo
+
+    # O cabeçalho do documento também pode ter linhas equidistantes.
+    # Só desempata se uma única grade tiver o padrão de duas colunas
+    # e não houver outra grade compatível ou continuação suspeita.
+    if binaria is not None:
+        compativeis = []
+        for candidato in empatados:
+            xs = _divisorias(binaria, candidato)
+            if _duas_colunas(xs, binaria.shape[1]):
+                compativeis.append((candidato, xs))
+        if len(compativeis) == 1:
+            candidato, xs = compativeis[0]
+            if _cabecalho_compativel(binaria, ys, candidato, xs, passo):
+                if not _continuacao_suspeita(binaria, ys, candidato, xs, passo):
+                    return candidato
+    raise ValueError('Mais de uma tabela candidata; nao foi possivel identificar com seguranca a lista de alunos.')
+
+
+def _divisorias(binaria, ys):
+    topo, base = ys[0], ys[-1]
+    w = binaria.shape[1]
+    recorte = binaria[topo:base, :]
+    vertical = cv2.morphologyEx(
+        recorte, cv2.MORPH_OPEN,
+        cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(1, (base - topo) // 4)))
+    )
+    _, _, stats, _ = cv2.connectedComponentsWithStats(vertical)
+    return sorted(int(x + largura // 2) for x, _, largura, altura, _ in stats[1:]
+                  if altura > 0.65 * (base - topo) and largura < w * 0.025)
+
+
+def _duas_colunas(xs, w):
+    return len(xs) == 3 and min(np.diff(xs)) >= w * 0.2
+
+
+def _mesmas_divisorias(binaria, y1, y2, xs):
+    encontradas = _divisorias(binaria, [y1, y2])
+    return _duas_colunas(encontradas, binaria.shape[1]) and all(
+        abs(a - b) <= max(5, binaria.shape[1] * 0.012)
+        for a, b in zip(encontradas, xs)
+    )
+
+
+def _cabecalho_compativel(binaria, ys, candidato, xs, passo):
+    i = ys.index(candidato[0])
+    if i == 0:
+        return False
+    anterior = ys[i - 1]
+    # Nas fichas conhecidas, o cabeçalho Alunos/Assinatura é ~1,5 linha.
+    return (1.25 * passo <= candidato[0] - anterior <= 2.4 * passo
+            and _mesmas_divisorias(binaria, anterior, candidato[0], xs))
+
+
+def _continuacao_suspeita(binaria, ys, candidato, xs, passo):
+    i = ys.index(candidato[-1])
+    if i + 1 == len(ys):
+        return False
+    seguinte = ys[i + 1]
+    return (seguinte - candidato[-1] <= 4 * passo and
+            _mesmas_divisorias(binaria, candidato[-1], seguinte, xs))
 
 
 def detectar_tabela(imagem: np.ndarray) -> dict:
     """Recebe RGB; devolve imagem alinhada e caixas (x1,y1,x2,y2)."""
     h, w = imagem.shape[:2]
-    linhas, rotulos = _horizontais(_binarizar(imagem))
-    grupo = _grupo_linhas(linhas, h)
+    binaria = _binarizar(imagem)
+    linhas, rotulos = _horizontais(binaria)
+    grupo = _grupo_linhas(linhas, h, binaria)
     # Estima a inclinacao das linhas reais da tabela.
     angulos = []
     for y, indice in linhas:
@@ -67,16 +128,9 @@ def detectar_tabela(imagem: np.ndarray) -> dict:
 
     binaria = _binarizar(alinhada)
     linhas, _ = _horizontais(binaria)
-    ys = _grupo_linhas(linhas, h)
+    ys = _grupo_linhas(linhas, h, binaria)
     topo, base = ys[0], ys[-1]
-    recorte = binaria[topo:base, :]
-    vertical = cv2.morphologyEx(
-        recorte, cv2.MORPH_OPEN,
-        cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(1, (base - topo) // 4)))
-    )
-    _, _, stats, _ = cv2.connectedComponentsWithStats(vertical)
-    xs = sorted(int(x + largura // 2) for x, _, largura, altura, _ in stats[1:]
-                if altura > 0.65 * (base - topo) and largura < w * 0.025)
+    xs = _divisorias(binaria, ys)
     if len(xs) != 3 or min(np.diff(xs)) < w * 0.2:
         raise ValueError(f'Esperadas 3 divisorias verticais; encontradas {len(xs)}.')
     esquerda, meio, direita = xs

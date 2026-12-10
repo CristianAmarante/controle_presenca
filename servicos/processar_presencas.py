@@ -49,7 +49,10 @@ def processar_presencas(arquivos, turma, progresso=None):
             if not imagens:
                 raise ValueError(f'PDF sem paginas: {nome}')
             for pagina, imagem in enumerate(imagens, 1):
-                celulas = preprocessar_tabela(detectar_tabela(imagem))
+                try:
+                    celulas = preprocessar_tabela(detectar_tabela(imagem))
+                except ValueError as exc:
+                    raise ValueError(f'Arquivo "{nome}", pagina {pagina}: {exc}') from exc
                 nomes = _indexar(reconhecer_nomes(celulas))
                 assinaturas = _indexar(detectar_assinaturas(celulas))
                 anotacoes = _indexar(detectar_anotacoes(celulas))
