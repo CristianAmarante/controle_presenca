@@ -2,6 +2,10 @@ import cv2
 import numpy as np
 
 
+class TabelaAmbiguaError(ValueError):
+    """A grade nao pode ser escolhida com seguranca."""
+
+
 def _binarizar(imagem):
     cinza = cv2.cvtColor(imagem, cv2.COLOR_RGB2GRAY)
     return cv2.adaptiveThreshold(
@@ -12,8 +16,12 @@ def _binarizar(imagem):
 
 def _horizontais(binaria):
     h, w = binaria.shape
+    # Fecha somente pequenas interrupcoes horizontais na mascara de deteccao.
+    # A imagem original e os recortes de assinaturas nao sao alterados.
+    ligada = cv2.morphologyEx(binaria, cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(cv2.MORPH_RECT, (max(3, round(w * 0.004)), 1)))
     mascara = cv2.morphologyEx(
-        binaria, cv2.MORPH_OPEN,
+        ligada, cv2.MORPH_OPEN,
         cv2.getStructuringElement(cv2.MORPH_RECT, (max(1, w // 6), 1))
     )
     _, rotulos, stats, _ = cv2.connectedComponentsWithStats(mascara)
@@ -59,7 +67,7 @@ def _grupo_linhas(linhas, altura, binaria=None):
             if _cabecalho_compativel(binaria, ys, candidato, xs, passo):
                 if not _continuacao_suspeita(binaria, ys, candidato, xs, passo):
                     return candidato
-    raise ValueError('Mais de uma tabela candidata; nao foi possivel identificar com seguranca a lista de alunos.')
+    raise TabelaAmbiguaError('Mais de uma tabela candidata; nao foi possivel identificar com seguranca a lista de alunos.')
 
 
 def _divisorias(binaria, ys):

@@ -6,7 +6,7 @@ import hashlib
 import re
 
 from processamento.leitor_pdf import ler_pdf
-from processamento.detector_tabela import detectar_tabela
+from processamento.detector_tabela import detectar_tabela, TabelaAmbiguaError
 from processamento.preprocessamento import preprocessar_tabela
 from processamento.ocr_paddle import reconhecer_nomes
 from processamento.detector_assinaturas import detectar_assinaturas
@@ -27,10 +27,12 @@ def _indexar(items):
     return d
 
 
-def processar_presencas(arquivos, turma, progresso=None):
+def processar_presencas(arquivos, turma, progresso=None, *, ignorar_ambiguas=False, paginas_ignoradas=None):
     """arquivos: lista de pares (nome, bytes). Retorna registros, aulas, recortes."""
     if not arquivos or not turma.strip():
         raise ValueError('Informe a turma e pelo menos um PDF.')
+    if ignorar_ambiguas and paginas_ignoradas is None:
+        raise ValueError("Informe a lista de paginas ignoradas para registrar as omissoes.")
     aulas, hashes, registros, recortes = set(), set(), [], {}
     entradas = []
     for nome, dados in arquivos:
@@ -50,7 +52,16 @@ def processar_presencas(arquivos, turma, progresso=None):
                 raise ValueError(f'PDF sem paginas: {nome}')
             for pagina, imagem in enumerate(imagens, 1):
                 try:
-                    celulas = preprocessar_tabela(detectar_tabela(imagem))
+                    tabela = detectar_tabela(imagem)
+                except TabelaAmbiguaError as exc:
+                    if not ignorar_ambiguas:
+                        raise TabelaAmbiguaError(f'Arquivo "{nome}", pagina {pagina}: {exc}') from exc
+                    paginas_ignoradas.append({"arquivo": nome, "pagina": pagina, "aula": aula, "motivo": str(exc)})
+                    continue
+                except ValueError as exc:
+                    raise ValueError(f'Arquivo "{nome}", pagina {pagina}: {exc}') from exc
+                try:
+                    celulas = preprocessar_tabela(tabela)
                 except ValueError as exc:
                     raise ValueError(f'Arquivo "{nome}", pagina {pagina}: {exc}') from exc
                 nomes = _indexar(reconhecer_nomes(celulas))
@@ -72,4 +83,6 @@ def processar_presencas(arquivos, turma, progresso=None):
                     recortes[chave] = {k: c[k] for k in ('nome_original', 'assinatura_original', 'assinatura_tratada')}
             if progresso:
                 progresso(i, len(entradas))
-    return registros, sorted(aulas), recortes
+    if not registros:
+        raise ValueError("Nenhuma pagina de presenca foi analisada com sucesso. Nao ha resultados nem certificados disponiveis.")
+    return registros, sorted({r["aula"] for r in registros}), recortes
