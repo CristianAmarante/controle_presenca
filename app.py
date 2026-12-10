@@ -57,19 +57,20 @@ with st.sidebar:
     st.caption('Exemplo: FS40 06.10.2026 (1).pdf. Envie todas as fichas do período.')
     fin=st.file_uploader('Relatório financeiro (.xls) — opcional',type=['xls'])
     st.caption('Aceita a lista de parcelas pendentes ou a lista de alunos sem parcelas pendentes (Total Pago).')
-    escopo=st.checkbox('O relatório financeiro corresponde à unidade e ao período das fichas.', key='financeiro_escopo_'+hashlib.sha256(fin.getvalue()).hexdigest()) if fin is not None else False
     st.caption('Sem o Excel, a seleção considera apenas a presença. Use o relatório financeiro do período correto.')
     iniciar=st.button('Processar documentos',type='primary')
     if st.button('Limpar resultados'):
         st.session_state.pop('auto_resultado',None)
         st.session_state.pop('auto_academico',None)
         st.session_state.pop('auto_certificados',None)
+        st.session_state.pop('certificado_excepcional',None)
     st.caption('Uso institucional autorizado. Processamento no servidor da aplicação; resultados ficam na sessão.')
 
 # Vincula o resultado aos documentos atuais, evitando exportacao desatualizada.
 chave=(turma,tuple(sorted((a.name,hashlib.sha256(a.getvalue()).hexdigest()) for a in pdfs)),
-       (fin.name,hashlib.sha256(fin.getvalue()).hexdigest(),escopo) if fin is not None else None, 'financeiro_v2')
+       (fin.name,hashlib.sha256(fin.getvalue()).hexdigest()) if fin is not None else None, 'financeiro_v3')
 if iniciar:
+    st.session_state.pop('certificado_excepcional',None)
     st.session_state.pop('auto_resultado',None)
     st.session_state.pop('auto_certificados',None)
     if not turma or not pdfs:
@@ -95,8 +96,6 @@ if iniciar:
                         rel=ler_relatorio_financeiro(p)
                     financeiro={k:rel[k] for k in ('modelo','total','unidade','periodo')}
                     financeiro['erro']=None
-                    if not escopo:
-                        raise ValueError('Confirme na barra lateral que o relatório corresponde à unidade e ao período das fichas e clique em Processar documentos novamente.')
                     if rel['modelo']==SEM_PENDENCIAS:
                         if rel['periodo'] and not all(rel['periodo'][0] <= a <= rel['periodo'][1] for a in aulas):
                             raise ValueError('As datas das fichas estão fora do período informado no relatório financeiro.')
@@ -114,6 +113,7 @@ if iniciar:
 
 lote=st.session_state.get('auto_resultado')
 if not lote or lote[0]!=chave:
+    st.session_state.pop('certificado_excepcional',None)
     st.subheader('Como começar')
     st.info('Informe a turma, envie as fichas e clique em Processar documentos. Se quiser, envie também a lista financeira.')
     st.stop()
@@ -180,6 +180,65 @@ else:
     except Exception as e:
         st.session_state.pop('auto_certificados',None)
         st.error(f'Não foi possível gerar os certificados: {e}. O relatório de frequência continua disponível.')
+# Emissão por exceção: seção fixa, sem justificativa nem motivos.
+st.markdown('### Emitir certificado por exceção')
+st.caption('Escolha um aluno não selecionado. Utilize somente para emissões autorizadas. A frequência e a seleção automática não serão modificadas.')
+nao_selecionados = sorted(
+    (i for i, r in enumerate(resultado) if not r['selecionado']),
+    key=lambda i: resultado[i]['nome'].casefold()
+)
+if financeiro['erro'] or unidade_cert_incompativel:
+    st.session_state.pop('certificado_excepcional', None)
+    st.warning('Emissão excepcional indisponível: valide o relatório financeiro ou utilize um template compatível com a unidade.')
+elif not nao_selecionados:
+    st.session_state.pop('certificado_excepcional', None)
+    st.info('Todos os alunos foram selecionados. Não há certificados por exceção a emitir.')
+else:
+    # Chave estável durante os reruns; registros homônimos continuam distintos.
+    id_lote = hashlib.sha256(repr(chave).encode('utf-8')).hexdigest()
+    contagem_nomes = {}
+    for i in nao_selecionados:
+        nome_chave = resultado[i]['nome'].strip().casefold()
+        contagem_nomes[nome_chave] = contagem_nomes.get(nome_chave, 0) + 1
+
+    def rotulo_excecao(i):
+        nome = resultado[i]['nome']
+        return f'{nome} (registro {i+1})' if contagem_nomes[nome.strip().casefold()] > 1 else nome
+
+    aluno_i = st.selectbox('Selecione o aluno', nao_selecionados,
+                           index=None, format_func=rotulo_excecao,
+                           placeholder='Escolha ou digite o nome do aluno',
+                           key=f'excecao_aluno_{id_lote}')
+    if aluno_i is None:
+        st.session_state.pop('certificado_excepcional', None)
+    else:
+        aluno = resultado[aluno_i]
+        chave_aluno = f'{id_lote}_{aluno_i}'
+        chave_emissao = (chave, aluno_i)
+        autorizado = st.checkbox('Confirmo que a emissão deste certificado está autorizada.',
+                                key=f'excecao_autorizacao_{chave_aluno}')
+        anterior = st.session_state.get('certificado_excepcional')
+        if anterior and (anterior[0] != chave_emissao or not autorizado):
+            st.session_state.pop('certificado_excepcional', None)
+        if st.button('Gerar certificado deste aluno', type='primary',
+                     key=f'excecao_gerar_{chave_aluno}', disabled=not autorizado):
+            st.session_state.pop('certificado_excepcional', None)
+            if autorizado:
+                try:
+                    # Somente uma cópia é enviada ao gerador.
+                    pacote_excecao = gerar_certificados([dict(aluno, selecionado=True)], aulas)
+                    item = pacote_excecao['arquivos'][0]
+                    st.session_state['certificado_excepcional'] = (chave_emissao, item)
+                except Exception as e:
+                    st.error(f'Não foi possível gerar o certificado excepcional: {e}')
+        emitido = st.session_state.get('certificado_excepcional')
+        if emitido and emitido[0] == chave_emissao and autorizado:
+            item = emitido[1]
+            st.success('Certificado pronto para baixar.')
+            st.download_button('Baixar certificado individual (PDF)', item['pdf'],
+                file_name='EXCECAO_' + item['arquivo'], mime='application/pdf',
+                key=f'excecao_download_{chave_aluno}')
+    st.caption('Certificados excepcionais são baixados separadamente do ZIP automático.')
 st.caption('Modelo institucional fornecido, com Sede Sul e assinatura impressa. Emissão restrita a uso autorizado; a análise automática verifica presença e o filtro escolhido, não participação ou desempenho.')
 with st.expander(f'Por que os outros alunos ficaram de fora? ({len(resultado)-len(selecionados)})'):
     st.dataframe(tabela([r for r in resultado if not r['selecionado']]),hide_index=True,use_container_width=True)
