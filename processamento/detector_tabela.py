@@ -1,5 +1,9 @@
+import os
 import cv2
 import numpy as np
+
+# Limita as threads nativas em servidores pequenos. Não altera a resolução.
+cv2.setNumThreads(max(1, int(os.environ.get("PRESENCA_CV_THREADS", "2"))))
 
 
 class TabelaAmbiguaError(ValueError):
@@ -160,6 +164,17 @@ def _continuacao_suspeita(binaria, ys, candidato, xs, passo):
             _mesmas_divisorias(binaria, candidato[-1], seguinte, xs))
 
 
+def _pontos_linha(rotulos, y, indice):
+    # _horizontais aceita componentes com altura < 2,5% da página.
+    # A faixa contém todos os pixels do componente, na mesma ordem original.
+    h = rotulos.shape[0]
+    raio = int(np.ceil(h * 0.025)) + 1
+    inicio = max(0, y - raio)
+    fim = min(h, y + raio + 1)
+    yy, xx = np.where(rotulos[inicio:fim] == indice)
+    return yy + inicio, xx
+
+
 def detectar_tabela(imagem: np.ndarray) -> dict:
     """Recebe RGB; devolve imagem alinhada e caixas (x1,y1,x2,y2)."""
     h, w = imagem.shape[:2]
@@ -170,13 +185,14 @@ def detectar_tabela(imagem: np.ndarray) -> dict:
     angulos = []
     for y, indice in linhas:
         if y in grupo:
-            yy, xx = np.where(rotulos == indice)
+            yy, xx = _pontos_linha(rotulos, y, indice)
             vx, vy, _, _ = cv2.fitLine(
                 np.column_stack((xx, yy)).astype(np.float32),
                 cv2.DIST_L2, 0, 0.01, 0.01
             ).ravel()
             angulos.append(np.degrees(np.arctan(float(vy) / float(vx))))
     angulo = float(np.median(angulos))
+    del rotulos
     matriz = cv2.getRotationMatrix2D((w / 2, h / 2), angulo, 1)
     alinhada = cv2.warpAffine(imagem, matriz, (w, h), borderValue=(255, 255, 255))
 
@@ -243,8 +259,8 @@ def recuperar_tabela(imagem, ler_cabecalhos=None):
     binaria = _binarizar(imagem)
     linhas, rotulos = _horizontais(binaria, 0.012)
     angulos = []
-    for _, indice in linhas:
-        yy, xx = np.where(rotulos == indice)
+    for y, indice in linhas:
+        yy, xx = _pontos_linha(rotulos, y, indice)
         if len(xx) < 2:
             continue
         vx, vy, _, _ = cv2.fitLine(np.column_stack((xx, yy)).astype(np.float32),
@@ -252,6 +268,7 @@ def recuperar_tabela(imagem, ler_cabecalhos=None):
         if abs(float(vx)) > 1e-6:
             angulos.append(np.degrees(np.arctan(float(vy)/float(vx))))
     angulo = float(np.median(angulos)) if angulos else 0.0
+    del rotulos
     matriz = cv2.getRotationMatrix2D((w/2, h/2), angulo, 1)
     alinhada = cv2.warpAffine(imagem, matriz, (w, h), borderValue=(255,255,255))
     binaria = _binarizar(alinhada)

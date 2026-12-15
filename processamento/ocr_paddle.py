@@ -1,11 +1,14 @@
 """OCR experimental PP-OCRv6 Medium, compativel com as celulas existentes."""
 from functools import lru_cache
+from threading import RLock
 import math
 import re
 import cv2
 import numpy as np
 
 MODELO = 'PP-OCRv6_medium_rec'
+# Um único modelo por processo, protegido inclusive na primeira carga.
+_LOCK_OCR = RLock()
 
 
 @lru_cache(maxsize=1)
@@ -55,8 +58,9 @@ def preparar_nome(celula, variante):
 def ler_recortes(imagens, modelo=None):
     if not imagens:
         return []
-    modelo = modelo if modelo is not None else obter_modelo()
-    resultados = list(modelo.predict(input=imagens, batch_size=4))
+    with _LOCK_OCR:
+        modelo = modelo if modelo is not None else obter_modelo()
+        resultados = list(modelo.predict(input=imagens, batch_size=4))
     if len(resultados) != len(imagens):
         raise RuntimeError('Quantidade de resultados diferente dos recortes.')
     leituras = []

@@ -2,6 +2,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from io import BytesIO
 import hashlib
+from time import perf_counter
 import pandas as pd
 import streamlit as st
 from servicos.processar_presencas import processar_presencas, identificar_aula
@@ -15,7 +16,7 @@ st.set_page_config(page_title='Controle de presença', page_icon='📋', layout=
 
 def motivo(r):
     if r['selecionado']: return 'Selecionado'
-    if r['situacao_selecao'] == 'ANALISE PARCIAL': return 'Análise incompleta — há páginas não analisadas'
+    if r['situacao_selecao'] == 'ANALISE ESTIMADA': return 'Frequência integral detectada — tabela recuperada, resultado estimado'
     if r['situacao'] == 'MATRICULA TRANCADA': return 'Anotação de trancamento identificada'
     if r.get('suspeita_trancamento'): return 'Possível matrícula trancada (não confirmada)'
     if r['situacao_selecao'] == 'FINANCEIRO NAO VALIDADO': return 'Frequência integral; arquivo financeiro não validado'
@@ -37,14 +38,18 @@ def seguro(v):
     return "'"+v if isinstance(v,str) and v.lstrip().startswith(('=','+','-','@')) else v
 
 
-def excel(registros,resultado,paginas_ignoradas=()):
+def excel(registros,resultado,paginas_recuperadas=()):
     buf = BytesIO()
     with pd.ExcelWriter(buf,engine='openpyxl') as w:
-        if paginas_ignoradas:
-            pd.DataFrame([{'Aviso':'ANÁLISE PARCIAL: páginas ignoradas. Não comprova 100% no período. Presenças e faltas referem-se somente às páginas lidas.'}]).to_excel(w,sheet_name='Aviso',index=False)
-            df_ign = pd.DataFrame(paginas_ignoradas)
-            for c in df_ign.columns: df_ign[c]=df_ign[c].map(seguro)
-            df_ign.to_excel(w,sheet_name='Paginas ignoradas',index=False)
+        if paginas_recuperadas:
+            pd.DataFrame([{'Aviso':'ANÁLISE ESTIMADA: páginas processadas com recuperação alternativa. A grade escolhida pode não corresponder à lista completa. Não comprova 100% no período.'}]).to_excel(w,sheet_name='Aviso',index=False)
+            df_rec = pd.DataFrame(paginas_recuperadas)
+            for c in df_rec.columns: df_rec[c]=df_rec[c].map(seguro)
+            df_rec.to_excel(w,sheet_name='Paginas recuperadas',index=False)
+        if paginas_recuperadas:
+            df_est=tabela([r for r in resultado if r.get('candidato_estimado')])
+            for c in df_est.columns: df_est[c]=df_est[c].map(seguro)
+            df_est.to_excel(w,sheet_name='Candidatos estimados',index=False)
         for nome,df in [('Selecionados',tabela([r for r in resultado if r['selecionado']])),
                         ('Todos os alunos',tabela(resultado)),('Detalhes',pd.DataFrame(resultado)),('Registros',pd.DataFrame(registros))]:
             for c in df.columns: df[c]=df[c].map(seguro)
@@ -71,12 +76,21 @@ with st.sidebar:
         st.session_state.pop('tabela_ambigua',None)
         st.session_state.pop('auto_academico',None)
         st.session_state.pop('auto_certificados',None)
+        st.session_state.pop('auto_excel',None)
+        st.session_state.pop('tempo_analise',None)
         st.session_state.pop('certificado_excepcional',None)
     st.caption('Uso institucional autorizado. Processamento no servidor da aplicação; resultados ficam na sessão.')
 
 # Vincula o resultado aos documentos atuais, evitando exportacao desatualizada.
 chave=(turma,tuple(sorted((a.name,hashlib.sha256(a.getvalue()).hexdigest()) for a in pdfs)),
-       (fin.name,hashlib.sha256(fin.getvalue()).hexdigest()) if fin is not None else None, 'financeiro_v10')
+       (fin.name,hashlib.sha256(fin.getvalue()).hexdigest()) if fin is not None else None, 'financeiro_v13')
+# Retém somente o lote corrente; dados pessoais nunca entram em cache global.
+for _k in ('auto_resultado','auto_certificados','auto_excel'):
+    _v = st.session_state.get(_k)
+    if _v and _v[0] != chave:
+        st.session_state.pop(_k, None)
+if st.session_state.get('auto_academico') and st.session_state['auto_academico'][0] != chave[:2]:
+    st.session_state.pop('auto_academico', None)
 pendente=st.session_state.get('tabela_ambigua')
 if pendente and pendente[0]!=chave:
     st.session_state.pop('tabela_ambigua',None)
@@ -84,27 +98,30 @@ if pendente and pendente[0]!=chave:
 continuar=False
 if pendente and not iniciar:
     st.warning('Não foi possível identificar uma tabela com segurança: '+pendente[1])
-    st.info('Você pode ignorar as páginas ambíguas e processar as demais. O resultado será parcial; certificados automáticos não serão emitidos.')
-    continuar=st.button('Continuar processamento mesmo assim',type='primary',key='continuar_ambiguas')
+    st.info('Ao continuar, o sistema tentará recuperar a tabela da própria página e analisar seus alunos. Nenhuma página será descartada. Se a recuperação funcionar, o resultado será estimado e a emissão excepcional continuará disponível.')
+    continuar=st.button('Continuar processamento mesmo assim',type='primary',key='recuperar_ambiguas')
 if iniciar or continuar:
     st.session_state.pop('tabela_ambigua',None)
     st.session_state.pop('certificado_excepcional',None)
     st.session_state.pop('auto_resultado',None)
     st.session_state.pop('auto_certificados',None)
+    st.session_state.pop('auto_excel',None)
+    st.session_state.pop('tempo_analise',None)
     if not turma or not pdfs:
         st.warning('Informe a turma e envie pelo menos uma ficha de presença.')
     else:
         barra=st.progress(0,text='Analisando documentos…')
+        inicio_analise=perf_counter()
         try:
             # Reusa o processamento academico quando apenas o financeiro muda.
             cache=st.session_state.get('auto_academico')
-            ignoradas=[]
+            recuperadas=[]
             todas_aulas=sorted({identificar_aula(a.name,turma) for a in pdfs})
             if cache and cache[0]==chave[:2] and not continuar:
                 registros,aulas=cache[1:]
             else:
-                registros,aulas,_=processar_presencas([(a.name,a.getvalue()) for a in pdfs],turma,lambda i,n:barra.progress(i/n,text=f'Fichas analisadas: {i} de {n}'), ignorar_ambiguas=continuar,paginas_ignoradas=ignoradas)
-                if not ignoradas:
+                registros,aulas,_=processar_presencas([(a.name,a.getvalue()) for a in pdfs],turma,lambda i,n:barra.progress(i/n,text=f'Fichas analisadas: {i} de {n}'), recuperar_ambiguas=continuar,paginas_recuperadas=recuperadas, manter_recortes=False)
+                if not recuperadas:
                     st.session_state['auto_academico']=(chave[:2],registros,aulas)
             registros_brutos=registros
             # Preserva o processamento acadêmico mesmo que o Excel seja inválido.
@@ -127,15 +144,19 @@ if iniciar or continuar:
                 except Exception as e:
                     financeiro['erro']=str(e)
                     resultado=[dict(r, selecionado=False, situacao_financeira='NAO VALIDADA', situacao_selecao='FINANCEIRO NAO VALIDADO', motivo_financeiro='Relatório financeiro não validado.') if r['selecionado'] else dict(r) for r in academico]
-            if ignoradas:
-                # Nao declarar presenca integral no periodo quando faltam paginas.
-                resultado=[dict(r, selecionado=False, frequencia_pct=None,
-                    situacao_selecao='ANALISE PARCIAL' if r['selecionado'] else r['situacao_selecao'],
-                    analise_parcial=True) for r in resultado]
-            st.session_state['auto_resultado']=(chave,registros,aulas,resultado,financeiro,ignoradas,todas_aulas)
+            if recuperadas:
+                # Recuperação alternativa não equivale a confirmação da grade.
+                resultado=[dict(r, selecionado=False, candidato_estimado=bool(r['selecionado']),
+                    situacao_selecao='ANALISE ESTIMADA' if r['selecionado'] else r['situacao_selecao'],
+                    analise_estimada=True) for r in resultado]
+            st.session_state['auto_resultado']=(chave,registros,aulas,resultado,financeiro,recuperadas,todas_aulas)
+            st.session_state['tempo_analise']=perf_counter()-inicio_analise
         except TabelaAmbiguaError as e:
-            st.session_state['tabela_ambigua']=(chave,str(e))
-            st.rerun()
+            if continuar:
+                st.error(f'Não foi possível recuperar a tabela: {e}. Nenhuma página foi ignorada.')
+            else:
+                st.session_state['tabela_ambigua']=(chave,str(e))
+                st.rerun()
         except Exception as e:
             st.error(f'Não foi possível concluir o processamento: {e}')
         finally:
@@ -147,16 +168,16 @@ if not lote or lote[0]!=chave:
     st.subheader('Como começar')
     st.info('Informe a turma, envie as fichas e clique em Processar documentos. Se quiser, envie também a lista financeira.')
     st.stop()
-_,registros,aulas,resultado,financeiro,ignoradas,todas_aulas=lote
+_,registros,aulas,resultado,financeiro,recuperadas,todas_aulas=lote
 selecionados=[r for r in resultado if r['selecionado']]
 trancados=[r for r in resultado if r['situacao']=='MATRICULA TRANCADA']
 inconclusivos=[r for r in resultado if not r['selecionado'] and motivo(r) in ('Nome ou assinatura inconclusivo','Não consta em todas as fichas','Identidade ou nome financeiro inconclusivo','Possível matrícula trancada (não confirmada)')]
 excluidos=[r for r in resultado if r['situacao_selecao']=='EXCLUIDO POR INADIMPLENCIA']
 st.subheader('2. Resultado da análise automática')
-st.caption(f'Turma {turma} · {len(aulas)} de {len(todas_aulas)} data(s) com registros lidos · {todas_aulas[0]} a {todas_aulas[-1]}')
-if ignoradas:
-    st.warning(f'ANÁLISE PARCIAL: {len(ignoradas)} página(s) não analisada(s). Os números abaixo se referem somente às páginas lidas. Nenhum aluno foi selecionado automaticamente para certificação.')
-    st.dataframe(pd.DataFrame(ignoradas).rename(columns={'arquivo':'Arquivo','pagina':'Página','aula':'Data','motivo':'Motivo'}),hide_index=True,use_container_width=True)
+st.caption(f'Turma {turma} · {len(aulas)} de {len(todas_aulas)} data(s) processada(s) · {todas_aulas[0]} a {todas_aulas[-1]}')
+if recuperadas:
+    st.warning(f'ANÁLISE ESTIMADA: {len(recuperadas)} página(s) processada(s) com recuperação alternativa. Nenhuma página foi descartada. A tabela recuperada pode conter erros de recorte ou omitir linhas. Certificados automáticos não serão emitidos.')
+    st.dataframe(pd.DataFrame(recuperadas).rename(columns={'arquivo':'Arquivo','pagina':'Página','aula':'Data','motivo':'Motivo','linhas':'Linhas processadas','candidatas':'Grades candidatas','titulos_confirmados':'Títulos reconhecidos','possivel_continuacao':'Possível continuação'}),hide_index=True,use_container_width=True)
 a,b,c,d=st.columns(4)
 a.metric('Alunos identificados',len(resultado)); b.metric('Selecionados',len(selecionados)); c.metric('Trancamentos identificados',len(trancados)); d.metric('Não conclusivos',len(inconclusivos))
 if financeiro['erro']:
@@ -180,9 +201,21 @@ if inconclusivos: st.warning('Registros que o sistema não conseguiu interpretar
 st.markdown('### Alunos selecionados')
 st.write('Presença detectada em todas as fichas enviadas, sem pendências de identificação e conforme o filtro escolhido.')
 if selecionados: st.dataframe(tabela(selecionados),hide_index=True,use_container_width=True)
-elif ignoradas: st.info('Seleção automática indisponível: análise parcial.')
+elif recuperadas:
+    st.info('Seleção automática indisponível: análise estimada. Confira abaixo os candidatos identificados pela análise.')
+    estimados=[r for r in resultado if r.get('candidato_estimado')]
+    if estimados:
+        st.markdown('#### Candidatos com presença integral detectada')
+        st.dataframe(tabela(estimados),hide_index=True,use_container_width=True)
 else: st.info('Seleção final indisponível enquanto o relatório financeiro não for validado.' if financeiro['erro'] else 'Nenhum aluno atendeu aos critérios automáticos.')
-st.download_button('Baixar relatório Excel',excel(registros,resultado,ignoradas),file_name=f'frequencia_{turma}{"_PARCIAL" if ignoradas else ""}.xlsx',mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',type='primary')
+# O Excel é serializado apenas uma vez por análise, não a cada clique.
+cache_excel = st.session_state.get('auto_excel')
+if not cache_excel or cache_excel[0] != chave:
+    cache_excel = (chave, excel(registros,resultado,recuperadas))
+    st.session_state['auto_excel'] = cache_excel
+st.download_button('Baixar relatório Excel',cache_excel[1],file_name=f'frequencia_{turma}{"_ESTIMADO" if recuperadas else ""}.xlsx',mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',type='primary',on_click='ignore')
+if 'tempo_analise' in st.session_state:
+    st.caption(f"Tempo de análise: {st.session_state['tempo_analise']:.1f} s (sem exportação).")
 st.markdown('### Certificados Aluno Nota 10')
 mes_cert, ano_cert = periodo_certificado(todas_aulas)
 st.caption(f'Mês de referência: {mes_cert.capitalize()} de {ano_cert} · Sede Sul')
@@ -191,9 +224,9 @@ if len({a[:7] for a in todas_aulas}) > 1:
 unidade_cert_incompativel = bool(financeiro.get('unidade') and 'SUL' not in financeiro['unidade'].upper())
 if unidade_cert_incompativel and not financeiro['erro']:
     st.warning('O relatório financeiro é de outra unidade. O template atual diz Sede Sul; a emissão de certificados está bloqueada para evitar certificados com unidade incorreta.')
-if financeiro['erro'] or unidade_cert_incompativel or ignoradas or not selecionados:
+if financeiro['erro'] or unidade_cert_incompativel or recuperadas or not selecionados:
     st.session_state.pop('auto_certificados',None)
-    st.info('Certificados bloqueados: relatório financeiro não validado.' if financeiro['erro'] else 'Certificados indisponíveis: template da unidade incompatível.' if unidade_cert_incompativel else 'Certificados automáticos bloqueados: análise parcial.' if ignoradas else 'Nenhum certificado gerado, pois não há alunos selecionados.')
+    st.info('Certificados bloqueados: relatório financeiro não validado.' if financeiro['erro'] else 'Certificados indisponíveis: template da unidade incompatível.' if unidade_cert_incompativel else 'Certificados automáticos bloqueados: análise estimada.' if recuperadas else 'Nenhum certificado gerado, pois não há alunos selecionados.')
 else:
     try:
         cache_cert = st.session_state.get('auto_certificados')
@@ -206,11 +239,17 @@ else:
         st.success(f"{len(pacote['arquivos'])} certificado(s) pronto(s).")
         st.download_button('Baixar todos os certificados (ZIP)',pacote['zip'],
                            file_name=f'certificados_{turma}_{mes_cert}_{ano_cert}.zip',
-                           mime='application/zip',type='primary',key='baixar_certificados_zip')
-        with st.expander('Baixar certificados individualmente'):
-            for i,item in enumerate(pacote['arquivos']):
-                st.download_button(item['nome'],item['pdf'],file_name=item['arquivo'],
-                                   mime='application/pdf',key=f'certificado_{i}')
+                           mime='application/zip',type='primary',key='baixar_certificados_zip',on_click='ignore')
+        # Um download individual de cada vez, sem registrar dezenas de botões
+        # e payloads binários no servidor.
+        itens = pacote['arquivos']
+        escolhido = st.selectbox('Baixar certificado individual', range(len(itens)),
+                                  index=None, format_func=lambda i: itens[i]['nome'],
+                                  placeholder='Escolha o aluno', key='certificado_individual_v13')
+        if escolhido is not None:
+            item = itens[escolhido]
+            st.download_button('Baixar PDF',item['pdf'],file_name=item['arquivo'],
+                               mime='application/pdf',key='certificado_individual_download',on_click='ignore')
     except Exception as e:
         st.session_state.pop('auto_certificados',None)
         st.error(f'Não foi possível gerar os certificados: {e}. O relatório de frequência continua disponível.')
@@ -271,12 +310,12 @@ else:
             st.success('Certificado pronto para baixar.')
             st.download_button('Baixar certificado individual (PDF)', item['pdf'],
                 file_name='EXCECAO_' + item['arquivo'], mime='application/pdf',
-                key=f'excecao_download_{chave_aluno}')
+                key=f'excecao_download_{chave_aluno}',on_click='ignore')
     st.caption('Certificados excepcionais são baixados separadamente do ZIP automático.')
 st.caption('Modelo institucional fornecido, com Sede Sul e assinatura impressa. Emissão restrita a uso autorizado; a análise automática verifica presença e o filtro escolhido, não participação ou desempenho.')
-with st.expander(f'Por que os outros alunos ficaram de fora? ({len(resultado)-len(selecionados)})'):
+if st.checkbox(f'Mostrar alunos não selecionados ({len(resultado)-len(selecionados)})', key='mostrar_nao_selecionados_v13'):
     st.dataframe(tabela([r for r in resultado if not r['selecionado']]),hide_index=True,use_container_width=True)
-with st.expander('Ver presença de todos por data'):
-    rotulos={'PRESENTE':'Presente','FALTA':'Falta','REVISAR':'Não conclusivo','NAO_LISTADO':'Não consta nas páginas lidas' if ignoradas else 'Não consta'}
+if st.checkbox('Ver presença de todos por data', key='mostrar_detalhes_v13'):
+    rotulos={'PRESENTE':'Presente','FALTA':'Falta','REVISAR':'Não conclusivo','NAO_LISTADO':'Não identificado na análise estimada' if recuperadas else 'Não consta'}
     st.dataframe(pd.DataFrame([{'Aluno':r['nome'],**{a:rotulos[r['aula_'+a]] for a in aulas},'Resultado':motivo(r)} for r in resultado]),hide_index=True,use_container_width=True)
 st.caption('A leitura de anotações manuscritas pelo PaddleOCR é experimental. O relatório é uma análise automatizada das fichas, não uma confirmação oficial de matrícula ou presença.')
